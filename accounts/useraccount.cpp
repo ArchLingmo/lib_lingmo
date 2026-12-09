@@ -23,11 +23,55 @@
 #include "useraccount.h"
 #include "useraccount_p.h"
 
+#include <QtCore/QDir>
+#include <QtCore/QFile>
+#include <QtCore/QPointer>
+#include <QtCore/QProcess>
+
 #include <sys/types.h>
 #include <unistd.h>
 #include <pwd.h>
 
 namespace QtAccountsService {
+
+/*
+ * Lingmo logs in through SDDM, whose [Autologin] AccountsService doesn't manage
+ * (on Arch it only writes GDM's config): read the effective User= the way SDDM
+ * merges its files, and change it through lingmo-sddm-helper (lingmo-core).
+ */
+static QString sddmAutologinUserIn(const QString &path, const QString &current)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
+        return current;
+    QString user = current;
+    bool inAutologin = false;
+    while (!file.atEnd()) {
+        const QString line = QString::fromUtf8(file.readLine()).trimmed();
+        if (line.startsWith(QLatin1Char('['))) {
+            inAutologin = (line == QLatin1String("[Autologin]"));
+        } else if (inAutologin) {
+            const int eq = line.indexOf(QLatin1Char('='));
+            if (eq > 0 && line.left(eq).trimmed() == QLatin1String("User"))
+                user = line.mid(eq + 1).trimmed();
+        }
+    }
+    return user;
+}
+
+static QString sddmAutologinUser()
+{
+    QString user;
+    const QStringList dirs = {QStringLiteral("/usr/lib/sddm/sddm.conf.d"),
+                              QStringLiteral("/etc/sddm.conf.d")};
+    for (const QString &dir : dirs) {
+        const QFileInfoList files = QDir(dir).entryInfoList({QStringLiteral("*.conf")},
+                                                            QDir::Files, QDir::Name);
+        for (const QFileInfo &fi : files)
+            user = sddmAutologinUserIn(fi.absoluteFilePath(), user);
+    }
+    return sddmAutologinUserIn(QStringLiteral("/etc/sddm.conf"), user);
+}
 
 /*
  * UserAccountPrivate
@@ -238,8 +282,8 @@ void UserAccount::setLocked(bool locked)
 */
 bool UserAccount::automaticLogin() const
 {
-    Q_D(const UserAccount);
-    return d->user->automaticLogin();
+    const QString name = userName();
+    return !name.isEmpty() && sddmAutologinUser() == name;
 }
 
 /*!
@@ -250,14 +294,34 @@ bool UserAccount::automaticLogin() const
 */
 void UserAccount::setAutomaticLogin(bool automaticLogin)
 {
-    Q_D(UserAccount);
-
     if (this->automaticLogin() == automaticLogin)
         return;
 
-    d->automaticLogin = automaticLogin;
-    d->user->SetAutomaticLogin(automaticLogin);
-    Q_EMIT automaticLoginChanged();
+    // Asks for an admin password (polkit); automaticLoginChanged() follows the
+    // file, so a cancelled dialog puts the switch back
+    QStringList args = {QStringLiteral("lingmo-sddm-helper"), QStringLiteral("--autologin")};
+    if (automaticLogin)
+        args << QStringLiteral("enable") << userName();
+    else
+        args << QStringLiteral("disable");
+
+    auto *process = new QProcess(this);
+    QPointer<UserAccount> self(this);
+    connect(process, &QProcess::finished, this, [self, process] {
+        process->deleteLater();
+        if (!self)
+            return;
+        self->d_func()->automaticLogin = self->automaticLogin();
+        Q_EMIT self->automaticLoginChanged();
+    });
+    connect(process, &QProcess::errorOccurred, this, [self, process](QProcess::ProcessError error) {
+        if (error != QProcess::FailedToStart)
+            return;
+        process->deleteLater();
+        if (self)
+            Q_EMIT self->automaticLoginChanged();
+    });
+    process->start(QStringLiteral("pkexec"), args);
 }
 
 /*!
